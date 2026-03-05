@@ -1,0 +1,95 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# mqtt-bench  –  Docker Compose high-scale test rig
+#
+# Each bench container lives in its own network namespace and therefore has its
+# own full ephemeral-port range (~64 k ports).  Spreading N replicas across the
+# broker means N × 64 k potential connections with zero host-level OS tuning.
+#
+# Usage:
+#   cp .env.example .env          # edit as needed
+#   docker compose up --build --scale bench=5
+#
+# The BENCH_INSTANCES variable must match the --scale value so each container
+# knows how to shard the total client count.
+# ─────────────────────────────────────────────────────────────────────────────
+
+services:
+
+  # ── MQTT broker ────────────────────────────────────────────────────────────
+  broker:
+    image: eclipse-mosquitto:2
+    container_name: mqtt-broker
+    restart: unless-stopped
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+    ports:
+      - "${BROKER_EXTERNAL_PORT:-1883}:1883"     # expose for external tools
+    networks:
+      bench-net:
+        ipv4_address: 172.28.0.2
+    ulimits:
+      nofile:
+        soft: 300000
+        hard: 300000
+    sysctls:
+      # Per-container kernel tuning – no host changes required
+      net.core.somaxconn:            65535
+      net.ipv4.tcp_max_syn_backlog:  65535
+      net.ipv4.tcp_fin_timeout:      15
+      net.ipv4.tcp_tw_reuse:         1
+      net.core.netdev_max_backlog:   65535
+    healthcheck:
+      test: ["CMD-SHELL", "mosquitto_pub -h 127.0.0.1 -t _health -m ping -q 0 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ── Bench workers ──────────────────────────────────────────────────────────
+  bench:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      broker:
+        condition: service_healthy
+    environment:
+      # Passed straight to the entrypoint; override via .env or --env
+      BROKER:           "${BROKER:-tcp://broker:1883}"
+      TOPIC:            "${TOPIC:-bench/test}"
+      PAYLOAD:          "${PAYLOAD:-}"               # empty → random base64
+      PAYLOAD_SIZE:     "${PAYLOAD_SIZE:-256}"
+      TOTAL_CLIENTS:    "${TOTAL_CLIENTS:-10000}"    # shared across ALL instances
+      MESSAGES:         "${MESSAGES:-0}"             # 0 = run until Ctrl-C
+      CONNECT_RATE:     "${CONNECT_RATE:-200}"       # conn/s per instance
+      MSG_RATE:         "${MSG_RATE:-10000}"         # total msg/s across ALL instances
+      QOS:              "${QOS:-0}"
+      RETAIN:           "${RETAIN:-false}"
+      KEEPALIVE:        "${KEEPALIVE:-60}"
+      USERNAME:         "${USERNAME:-}"
+      PASSWORD:         "${PASSWORD:-}"
+      CLIENT_PREFIX:    "${CLIENT_PREFIX:-bench}"
+      CONN_TIMEOUT:     "${CONN_TIMEOUT:-30}"
+      PUB_TIMEOUT:      "${PUB_TIMEOUT:-10}"
+      VERBOSE:          "${VERBOSE:-false}"
+      # Injected by the entrypoint wrapper – do NOT set manually
+      BENCH_INSTANCES:  "${BENCH_INSTANCES:-1}"
+    networks:
+      - bench-net
+    ulimits:
+      nofile:
+        soft: 150000
+        hard: 150000
+    sysctls:
+      # Each container gets its own network namespace → own port range
+      net.ipv4.ip_local_port_range:  "1024 65535"
+      net.ipv4.tcp_fin_timeout:      15
+      net.ipv4.tcp_tw_reuse:         1
+      net.core.netdev_max_backlog:   32768
+    entrypoint: ["/app/entrypoint.sh"]
+
+networks:
+  bench-net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16
